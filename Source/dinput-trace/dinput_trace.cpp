@@ -16,7 +16,6 @@
 
 static HMODULE g_real;
 static HWND g_cooperative_window;
-static HMODULE g_self;
 using DirectInput8CreateFn = HRESULT (WINAPI *)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN);
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -54,206 +53,16 @@ static void log_line(const char *fmt, ...) {
     CloseHandle(file);
 }
 
-static void hasp_log_line(const char *fmt, ...) {
-    char text[2048];
-    va_list args;
-    va_start(args, fmt);
-    _vsnprintf_s(text, sizeof(text), _TRUNCATE, fmt, args);
-    va_end(args);
-
-    char path[MAX_PATH];
-    GetModuleFileNameA(g_self, path, MAX_PATH);
-    char *slash = strrchr(path, '\\');
-    if (slash) strcpy_s(slash + 1, MAX_PATH - (slash + 1 - path), "hasp-trace.log");
-    HANDLE file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    char line[2300];
-    int n = _snprintf_s(line, sizeof(line), _TRUNCATE,
-        "%02u:%02u:%02u.%03u [pid %lu tid %lu] %s\r\n", st.wHour, st.wMinute,
-        st.wSecond, st.wMilliseconds, GetCurrentProcessId(), GetCurrentThreadId(), text);
-    DWORD written;
-    WriteFile(file, line, n, &written, nullptr);
-    CloseHandle(file);
-}
-
-static void hasp_hex(const char *operation, const void *buffer, unsigned long length) {
-    char out[3 * 64 + 1]{};
-    unsigned long shown = length < 64 ? length : 64;
-    if (!buffer) {
-        hasp_log_line("%s data=<null> length=%lu", operation, length);
-        return;
-    }
-    __try {
-        auto bytes = static_cast<const unsigned char *>(buffer);
-        for (unsigned long i = 0; i < shown; ++i)
-            _snprintf_s(out + i * 3, sizeof(out) - i * 3, _TRUNCATE, "%02X%s", bytes[i], i + 1 == shown ? "" : " ");
-        hasp_log_line("%s data[%lu/%lu]=%s%s", operation, shown, length, out,
-                      shown < length ? " ..." : "");
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        hasp_log_line("%s data=<unreadable %p> length=%lu exception=%08lX",
-                      operation, buffer, length, GetExceptionCode());
-    }
-}
-
-using HaspStatus = unsigned long;
-using HaspHandle = unsigned long;
-using HaspFileId = unsigned long;
-using HaspSize = unsigned long;
-using HaspFeature = unsigned long;
-
-static HMODULE g_jvs;
-static HaspStatus (WINAPI *g_jvs_noop)();
-static HaspStatus (WINAPI *g_jvs_login)(HaspFeature, const char *, HaspHandle *);
-static HaspStatus (WINAPI *g_jvs_logout)(HaspHandle);
-static HaspStatus (WINAPI *g_jvs_read)(HaspHandle, HaspFileId, HaspSize, HaspSize, void *);
-static HaspStatus (WINAPI *g_jvs_write)(HaspHandle, HaspFileId, HaspSize, HaspSize, const void *);
-
-static HaspStatus WINAPI trace_hasp_decrypt(HaspHandle handle, HaspSize length, void *buffer) {
-    hasp_hex("hasp_decrypt before", buffer, length);
-    HaspStatus status = g_jvs_noop();
-    hasp_hex("hasp_decrypt after", buffer, length);
-    hasp_log_line("hasp_decrypt(handle=%08lX length=%lu buffer=%p) => %lu", handle, length, buffer, status);
-    return status;
-}
-
-static HaspStatus WINAPI trace_hasp_encrypt(HaspHandle handle, HaspSize length, void *buffer) {
-    hasp_hex("hasp_encrypt before", buffer, length);
-    HaspStatus status = g_jvs_noop();
-    hasp_hex("hasp_encrypt after", buffer, length);
-    hasp_log_line("hasp_encrypt(handle=%08lX length=%lu buffer=%p) => %lu", handle, length, buffer, status);
-    return status;
-}
-
-static HaspStatus WINAPI trace_hasp_get_size(HaspHandle handle, HaspFileId file, HaspSize *size) {
-    HaspSize before = size ? *size : 0;
-    HaspStatus status = g_jvs_noop();
-    HaspSize after = size ? *size : 0;
-    hasp_log_line("hasp_get_size(handle=%08lX file=%lu size=%p before=%lu after=%lu) => %lu",
-                  handle, file, size, before, after, status);
-    return status;
-}
-
-static HaspStatus WINAPI trace_hasp_login(HaspFeature feature, const char *vendor, HaspHandle *handle) {
-    hasp_log_line("hasp_login(feature=%lu vendor=%p handleOut=%p)", feature, vendor, handle);
-    HaspStatus status = g_jvs_login(feature, vendor, handle);
-    hasp_log_line("hasp_login => status=%lu handle=%08lX", status, handle ? *handle : 0);
-    return status;
-}
-
-static HaspStatus WINAPI trace_hasp_logout(HaspHandle handle) {
-    HaspStatus status = g_jvs_logout(handle);
-    hasp_log_line("hasp_logout(handle=%08lX) => %lu", handle, status);
-    return status;
-}
-
-static HaspStatus WINAPI trace_hasp_read(HaspHandle handle, HaspFileId file, HaspSize offset,
-                                         HaspSize length, void *buffer) {
-    HaspStatus status = g_jvs_read(handle, file, offset, length, buffer);
-    hasp_log_line("hasp_read(handle=%08lX file=%lu offset=%lu length=%lu buffer=%p) => %lu",
-                  handle, file, offset, length, buffer, status);
-    if (!status) hasp_hex("hasp_read", buffer, length);
-    return status;
-}
-
-static HaspStatus WINAPI trace_hasp_write(HaspHandle handle, HaspFileId file, HaspSize offset,
-                                          HaspSize length, const void *buffer) {
-    hasp_log_line("hasp_write(handle=%08lX file=%lu offset=%lu length=%lu buffer=%p)",
-                  handle, file, offset, length, buffer);
-    hasp_hex("hasp_write", buffer, length);
-    HaspStatus status = g_jvs_write(handle, file, offset, length, buffer);
-    hasp_log_line("hasp_write => %lu", status);
-    return status;
-}
-
-static bool write_absolute_jump(void *entry, const void *destination) {
-    // mov rax, destination; jmp rax
-    unsigned char jump[12] = {0x48, 0xB8};
-    memcpy(jump + 2, &destination, sizeof(destination));
-    jump[10] = 0xFF;
-    jump[11] = 0xE0;
-    DWORD oldProtect;
-    if (!VirtualProtect(entry, sizeof(jump), PAGE_EXECUTE_READWRITE, &oldProtect)) return false;
-    memcpy(entry, jump, sizeof(jump));
-    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(jump));
-    DWORD ignored;
-    VirtualProtect(entry, sizeof(jump), oldProtect, &ignored);
-    return true;
-}
-
-static bool absolute_jump_matches(const void *entry, const void *destination) {
-    unsigned char expected[12] = {0x48, 0xB8};
-    memcpy(expected + 2, &destination, sizeof(destination));
-    expected[10] = 0xFF;
-    expected[11] = 0xE0;
-    return !memcmp(entry, expected, sizeof(expected));
-}
-
-static bool jvs_version_matches(HMODULE module) {
-    auto base = reinterpret_cast<const unsigned char *>(module);
-    const unsigned char noop[]   = {0x33, 0xC0, 0xC3};
-    const unsigned char logout[] = {0xC7, 0x05};
-    const unsigned char login[]  = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20};
-    const unsigned char read[]   = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x4C, 0x24, 0x50};
-    const unsigned char write[]  = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x54, 0x24, 0x50};
-    return !memcmp(base + 0x3D60, noop, sizeof(noop)) &&
-           !memcmp(base + 0x9850, logout, sizeof(logout)) &&
-           !memcmp(base + 0x9860, login, sizeof(login)) &&
-           !memcmp(base + 0x98A0, read, sizeof(read)) &&
-           !memcmp(base + 0x98D0, write, sizeof(write));
-}
-
-static DWORD WINAPI install_hasp_trace(void *) {
-    HMODULE hasp = nullptr;
-    for (unsigned i = 0; i < 300 && !(g_jvs && hasp); ++i) {
-        g_jvs = GetModuleHandleA("JVSEmuSW.dll");
-        hasp = GetModuleHandleA("hasp_windows_x64_100610.dll");
-        if (!(g_jvs && hasp)) Sleep(10);
-    }
-    if (!(g_jvs && hasp)) {
-        hasp_log_line("HASP trace not installed: modules did not load");
-        return 0;
-    }
-    if (!jvs_version_matches(g_jvs)) {
-        hasp_log_line("HASP trace not installed: unsupported JVSEmuSW.dll module=%p", g_jvs);
-        return 0;
-    }
-
-    auto base = reinterpret_cast<unsigned char *>(g_jvs);
-    g_jvs_noop = reinterpret_cast<decltype(g_jvs_noop)>(base + 0x3D60);
-    g_jvs_logout = reinterpret_cast<decltype(g_jvs_logout)>(base + 0x9850);
-    g_jvs_login = reinterpret_cast<decltype(g_jvs_login)>(base + 0x9860);
-    g_jvs_read = reinterpret_cast<decltype(g_jvs_read)>(base + 0x98A0);
-    g_jvs_write = reinterpret_cast<decltype(g_jvs_write)>(base + 0x98D0);
-
-    struct Hook { WORD ordinal; const char *name; const void *replacement; } hooks[] = {
-        {2,  "hasp_decrypt",  reinterpret_cast<const void *>(&trace_hasp_decrypt)},
-        {3,  "hasp_encrypt",  reinterpret_cast<const void *>(&trace_hasp_encrypt)},
-        {7,  "hasp_get_size", reinterpret_cast<const void *>(&trace_hasp_get_size)},
-        {13, "hasp_login",    reinterpret_cast<const void *>(&trace_hasp_login)},
-        {14, "hasp_logout",   reinterpret_cast<const void *>(&trace_hasp_logout)},
-        {15, "hasp_read",     reinterpret_cast<const void *>(&trace_hasp_read)},
-        {17, "hasp_write",    reinterpret_cast<const void *>(&trace_hasp_write)},
-    };
-
-    // JVSEmuSW may install its own jumps just after dinput8 is loaded. Reassert
-    // this outer logging layer briefly so our jumps are the final ones present.
-    for (unsigned pass = 0; pass < 200; ++pass) {
-        for (const auto &hook : hooks) {
-            void *entry = reinterpret_cast<void *>(GetProcAddress(hasp, MAKEINTRESOURCEA(hook.ordinal)));
-            if (entry && !absolute_jump_matches(entry, hook.replacement))
-                write_absolute_jump(entry, hook.replacement);
-        }
-        Sleep(10);
-    }
-    hasp_log_line("HASP trace installed: hasp=%p JVSEmuSW=%p (7 exports)", hasp, g_jvs);
-    return 0;
-}
-
 static const char *guid_text(REFGUID g) {
     static thread_local char out[64];
+    auto address = reinterpret_cast<uintptr_t>(&g);
+    // DirectInput property identifiers (DIPROP_RANGE, DIPROP_DEADZONE, etc.)
+    // are MAKEINTRESOURCE-style sentinel pointers, not dereferenceable GUIDs.
+    if (address <= 0xFFFF) {
+        _snprintf_s(out, sizeof(out), _TRUNCATE, "DIPROP(%llu)",
+                    static_cast<unsigned long long>(address));
+        return out;
+    }
     _snprintf_s(out, sizeof(out), _TRUNCATE,
         "{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
         g.Data1, g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2],
@@ -474,7 +283,7 @@ static HMODULE load_real() {
     return g_real;
 }
 
-__declspec(dllexport) HRESULT WINAPI DirectInput8Create(HINSTANCE inst,DWORD ver,REFIID iid,LPVOID *out,LPUNKNOWN outer) {
+extern "C" __declspec(dllexport) HRESULT WINAPI DirectInput8Create(HINSTANCE inst,DWORD ver,REFIID iid,LPVOID *out,LPUNKNOWN outer) {
     auto mod=load_real();
     if(!mod) return HRESULT_FROM_WIN32(GetLastError());
     auto fn=reinterpret_cast<DirectInput8CreateFn>(GetProcAddress(mod,"DirectInput8Create"));
@@ -491,18 +300,15 @@ static HRESULT forward_simple(const char *name) {
     auto fn=reinterpret_cast<HRESULT (WINAPI *)()>(GetProcAddress(mod,name));
     return fn ? fn() : E_NOTIMPL;
 }
-__declspec(dllexport) HRESULT WINAPI DllCanUnloadNow(){ return forward_simple("DllCanUnloadNow"); }
+extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow(){ return forward_simple("DllCanUnloadNow"); }
 extern "C" __declspec(dllexport) HRESULT WINAPI DllRegisterServer(){ return forward_simple("DllRegisterServer"); }
 extern "C" __declspec(dllexport) HRESULT WINAPI DllUnregisterServer(){ return forward_simple("DllUnregisterServer"); }
-__declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID c,REFIID i,LPVOID *o){ auto m=load_real(); if(!m)return E_FAIL; auto f=reinterpret_cast<HRESULT(WINAPI*)(REFCLSID,REFIID,LPVOID*)>(GetProcAddress(m,"DllGetClassObject")); return f?f(c,i,o):E_NOTIMPL; }
+extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID c,REFIID i,LPVOID *o){ auto m=load_real(); if(!m)return E_FAIL; auto f=reinterpret_cast<HRESULT(WINAPI*)(REFCLSID,REFIID,LPVOID*)>(GetProcAddress(m,"DllGetClassObject")); return f?f(c,i,o):E_NOTIMPL; }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if(reason==DLL_PROCESS_ATTACH) {
-        g_self=instance;
         DisableThreadLibraryCalls(instance);
         log_line("proxy process attach");
-        HANDLE thread=CreateThread(nullptr,0,install_hasp_trace,nullptr,0,nullptr);
-        if(thread) CloseHandle(thread);
     }
     if(reason==DLL_PROCESS_DETACH) log_line("proxy process detach");
     return TRUE;
